@@ -1678,6 +1678,25 @@ const server = http.createServer(async (req, res) => {
     if (path === '/ext/loader' && req.method === 'POST') return await extPost(req, res, 'loader');
     if (path === '/ext/assistant' && req.method === 'POST') return await extPost(req, res, 'assistant');
 
+    if (path === '/registry' && req.method === 'GET') {
+      return json(res, 200, {
+        ok: true,
+        service: 'aipass-web-bridge',
+        registry: {
+          version: '0.7.0',
+          models_count: cachedModels().length,
+          default_model: defaultModel,
+          endpoints: {
+            status: `http://${req.headers.host ?? 'localhost'}/status`,
+            models: `http://${req.headers.host ?? 'localhost'}/v1/models`,
+            chat: `http://${req.headers.host ?? 'localhost'}/v1/chat/completions`,
+            registry: `http://${req.headers.host ?? 'localhost'}/registry`,
+          },
+        },
+        data: cachedModels().map((m) => ({ id: m.id, object: 'model', owned_by: m.provider ?? 'aipass' })),
+      });
+    }
+
     if (path === '/status' || path === '/health') {
       const circuitStatus = bridgeDO.isCircuitBlocked();
       return json(res, 200, {

@@ -20,7 +20,7 @@ const CFG = await loadConfig({
   PORT: { env: 'AIPASS_PORT', type: 'number', default: 8787 },
   HOST: { env: 'AIPASS_HOST', type: 'string', default: '127.0.0.1' },
   STATEFUL_COORDINATOR: { env: 'AIPASS_STATEFUL_COORDINATOR', type: 'boolean', default: true },
-  MODELS: { env: 'AIPASS_MODELS', type: 'string', default: 'gemini-3.1-flash-lite,claude-sonnet-5@default' },
+  MODELS: { env: 'AIPASS_MODELS', type: 'string', default: 'gemini-3.1-flash-lite,claude-sonnet-5@default,gemini-enterprise-vertex' },
   TOOL_VISIBILITY: { env: 'AIPASS_TOOL_VISIBILITY', type: 'string', default: 'reasoning' },
   CONVERSATION_ID: { env: 'AIPASS_CONVERSATION_ID', type: 'string', default: '' },
   IDLE_TIMEOUT_MS: { env: 'AIPASS_IDLE_TIMEOUT_MS', type: 'number', default: 180_000 },
@@ -439,9 +439,11 @@ let modelRefresh = null;
 const MODEL_TTL_MS = 60_000;
 
 const cachedModels = () =>
-  modelCache.models.length
-    ? modelCache.models
-    : MODELS_FALLBACK.map((id) => ({ id, name: id, provider: null, free: false, ready: true, selectable: true, kind: kindOf(id), thinking: null }));
+  bridgeDO.dynamicModels.length
+    ? bridgeDO.dynamicModels
+    : modelCache.models.length
+      ? modelCache.models
+      : MODELS_FALLBACK.map((id) => ({ id, name: id, provider: null, free: false, ready: true, selectable: true, kind: kindOf(id), thinking: null }));
 
 // The thinking level a model will actually accept, or undefined. Falls back to
 // the common three when the model list has not been fetched yet, so a request

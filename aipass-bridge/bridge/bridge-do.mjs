@@ -438,16 +438,13 @@ export class BridgeDO {
 
       this.activeStreams.set(requestId, handler);
       try {
+        // Build the full Gemini-native request body that page.js expects in job.payload
+        // page.js runGeminiNative sends this directly to de.aipass.net/api/gemini/chat
+        const geminiPayload = BridgeDO.buildGeminiNativePayload(job, model, requestId);
         this.sendToClient(this.activeClient, ProtocolV2.EXECUTE_REQUEST, {
           requestId,
           sessionEpoch,
-          payload: {
-            job: { ...job, jobId: requestId, requestId, sessionEpoch },
-            model,
-            protocolVersion: PROTOCOL_VERSION,
-            catalogRevision: this.catalogRevision,
-            mappingRevision,
-          },
+          payload: geminiPayload,
         });
       } catch (error) {
         finish(reject, error);
@@ -599,6 +596,78 @@ export class BridgeDO {
     this.activeClient = null;
     this.conversationState = { conversationId: null, responseId: null, choiceId: null };
     this.evidenceRegistry.clear();
+  }
+
+  /**
+   * Build the full Gemini-native request body for Protocol v2 EXECUTE_REQUEST.
+   * This is sent as job.payload to page.js, which forwards it to de.aipass.net/api/gemini/chat
+   */
+  static buildGeminiNativePayload(job, model, requestId) {
+    const { text, parts = [], conversationId, thinkingLevel, kind } = job;
+
+    // Build messages array from text and parts (images/files)
+    const messages = [];
+    const userParts = [];
+
+    if (text) {
+      userParts.push({ text });
+    }
+
+    for (const part of parts) {
+      if (part.type === 'image' && part.text) {
+        // part.text is base64 data URI or base64 string
+        userParts.push({
+          inline_data: {
+            mime_type: part.mimeType || 'image/jpeg',
+            data: part.text.replace(/^data:image\/[^;]+;base64,/, ''),
+          },
+        });
+      } else if (part.type === 'file' && part.text) {
+        // File data - for now treat as text
+        userParts.push({ text: `[File: ${part.filename || 'unknown'}] ${part.text}` });
+      }
+    }
+
+    if (userParts.length > 0) {
+      messages.push({ role: 'user', parts: userParts });
+    }
+
+    // Build thinking_config based on thinkingLevel
+    let thinkingConfig;
+    if (thinkingLevel && thinkingLevel !== 'none') {
+      const budgetMap = { low: 1024, medium: 4096, high: 8192, max: 16384 };
+      thinkingConfig = { thinking_budget: budgetMap[thinkingLevel] || 4096 };
+    }
+
+    // Build generation_config
+    const generationConfig = {
+      temperature: 0.7,
+      top_p: 0.95,
+      top_k: 40,
+      max_output_tokens: 8192,
+      response_mime_type: 'text/plain',
+    };
+
+    // Safety settings - default to BLOCK_NONE for all categories
+    const safetySettings = [
+      { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+      { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+      { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+      { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+    ];
+
+    // Tools - enable Google Search grounding for chat models
+    const tools = kind === 'chat' ? [{ google_search: {} }] : undefined;
+
+    return {
+      model,
+      messages,
+      tools,
+      thinking_config: thinkingConfig,
+      safety_settings: safetySettings,
+      generation_config: generationConfig,
+      stream: true,
+    };
   }
 }
 

@@ -813,18 +813,34 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'from-page') {
     const p = msg.payload;
-    if (p.kind === 'chunk') post('/ext/chunk', { jobId: p.jobId, parts: p.parts });
-    else if (p.kind === 'done') { jobTabs.delete(p.jobId); post('/ext/done', { jobId: p.jobId, finishReason: p.finishReason }); }
-    else if (p.kind === 'error') {
-      void retryAfterCloudflare(p.jobId, p.message).then((retried) => {
-        if (!retried) {
-          jobTabs.delete(p.jobId);
-          post('/ext/error', { jobId: p.jobId, message: p.message });
-        }
-      });
+
+    // Translate legacy p.kind to Protocol v2 p.type and route through postBridge()
+    if (p.kind === 'chunk' || p.kind === 'done' || p.kind === 'error' || p.kind === 'loader') {
+      const translated = { ...p };
+      if (p.kind === 'chunk') translated.type = 'STREAM_CHUNK';
+      else if (p.kind === 'done') translated.type = 'STREAM_DONE';
+      else if (p.kind === 'error') translated.type = 'STREAM_ERROR';
+      else if (p.kind === 'loader') translated.type = 'STREAM_LOADER';
+
+      // For done/error/loader, clean up jobTabs as before
+      if (p.kind === 'done' || p.kind === 'error' || p.kind === 'loader') {
+        jobTabs.delete(p.jobId);
+      }
+
+      // For error, preserve retry logic
+      if (p.kind === 'error') {
+        void retryAfterCloudflare(p.jobId, p.message).then((retried) => {
+          if (!retried) {
+            postBridge(translated);
+          }
+        });
+        return;
+      }
+
+      postBridge(translated);
+      return;
     }
-    else if (p.kind === 'loader') { jobTabs.delete(p.jobId); post('/ext/loader', { jobId: p.jobId, raw: p.raw, message: p.message }); }
-    
+
     // Protocol v2 messages from page.js
     if (p.type === 'MODELS_DISCOVERED' || p.type === 'MODEL_READY'
       || p.type === 'STREAM_CHUNK' || p.type === 'STREAM_DONE'

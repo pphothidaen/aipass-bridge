@@ -445,6 +445,9 @@ const cachedModels = () =>
       ? modelCache.models
       : MODELS_FALLBACK.map((id) => ({ id, name: id, provider: null, free: false, ready: true, selectable: true, kind: kindOf(id), thinking: null }));
 
+// Assign legacy model fallback to BridgeDO after cachedModels is defined
+bridgeDO.getLegacyModels = cachedModels;
+
 // The thinking level a model will actually accept, or undefined. Falls back to
 // the common three when the model list has not been fetched yet, so a request
 // made before the first refresh is not silently stripped.
@@ -600,7 +603,7 @@ async function resolveConversation() {
   if (!conversationList.length) await loadConversations();
   const pick = conversationList[conversationIndex];
   if (!pick) {
-    throw new Error('no usable conversation — open https://de.aipass.net/chat, start one, then POST /config {"conversation":null}');
+    throw new Error('no usable conversation — open https://de.aipass.net/chat, start one, copy its ID from the URL, then POST /config {"conversation":"YOUR_CONV_ID"} or set AIPASS_CONVERSATION_ID env var');
   }
   conversationCache = pick.id;
   conversationIsTemporary = pick.isTemporary === true;
@@ -1080,7 +1083,11 @@ async function chatCompletions(req, res) {
 
   // Strict model verification (only when protocol v2 is active)
   if (useProtocolV2) {
-    const catalogEntry = bridgeDO.dynamicModels.find((entry) => entry.id === model);
+    // Fall back to legacy modelCache when Protocol v2 dynamicModels is empty
+    // This allows local dev to work without requiring active de.aipass.net tab
+    const catalogEntry = bridgeDO.dynamicModels.length
+      ? bridgeDO.dynamicModels.find((entry) => entry.id === model)
+      : cachedModels().find((entry) => entry.id === model);
     if (!catalogEntry || catalogEntry.ready === false || catalogEntry.selectable === false) {
       return oaiError(res, 422, `Model unverified: ${model}`, 'model_unverified');
     }

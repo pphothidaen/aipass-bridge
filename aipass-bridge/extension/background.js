@@ -258,6 +258,52 @@ async function getPagesStatus() {
   };
 }
 
+let lastSyncedSitesHash = '';
+
+function fnv1aHex(str) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function hashModels(models) {
+  if (!Array.isArray(models) || !models.length) return fnv1aHex('');
+  const normalized = models
+    .map((m) => `${m?.id || ''}|${m?.name || m?.displayName || ''}|${Boolean(m?.ready)}|${Boolean(m?.selectable)}`)
+    .sort()
+    .join('\n');
+  return fnv1aHex(normalized);
+}
+
+async function syncSitesStatus(force = false) {
+  try {
+    const pages = await getPagesStatus();
+    const summary = {
+      aipass: {
+        online: Boolean(pages.aipass?.online),
+        tabId: pages.aipass?.tabId ?? null,
+        tabUrl: pages.aipass?.tabUrl ?? null,
+        modelsHash: hashModels(pages.aipass?.models),
+      },
+      vertex: {
+        online: Boolean(pages.vertex?.online),
+        tabId: pages.vertex?.tabId ?? null,
+        tabUrl: pages.vertex?.tabUrl ?? null,
+        modelsHash: hashModels(pages.vertex?.models),
+      },
+    };
+    const payloadHash = fnv1aHex(JSON.stringify(summary));
+    if (!force && payloadHash === lastSyncedSitesHash) return;
+    lastSyncedSitesHash = payloadHash;
+    await post('/ext/sites', pages);
+  } catch {
+    // Never throw from site status sync
+  }
+}
+
 async function findAipassTab() {
   const leaderTabId = tabCoordinator.getLeaderTabId();
   if (leaderTabId != null) {
@@ -327,7 +373,7 @@ async function ensureContentScript(tab) {
 }
 
 async function handleJob(job) {
-  let targetModel = job.modelId || job.model;
+  let targetModel = job.modelId || job.model || job.payload?.model;
   if (!targetModel) {
     targetModel = await getDefaultModel();
   }
@@ -398,6 +444,18 @@ function handleEvent(name, data) {
       const tab = await findChatTab();
       if (tab) chrome.tabs.reload(tab.id).catch(() => {});
     })();
+  } else if (name === 'discover_models') {
+    (async () => {
+      const [aipassTabs, vertexTabs] = await Promise.all([
+        chrome.tabs.query({ url: ['https://*.aipass.net/*', 'https://aipass.net/*'] }).catch(() => []),
+        chrome.tabs.query({ url: ['https://vertexaisearch.cloud.google/*', 'https://*.cloud.google/*'] }).catch(() => []),
+      ]);
+      const allTabs = [...aipassTabs, ...vertexTabs];
+      await Promise.allSettled(
+        allTabs.map((t) => chrome.tabs.sendMessage(t.id, { type: 'discover_models' }).catch(() => {}))
+      );
+      void syncSitesStatus(true);
+    })();
   }
 }
 
@@ -425,6 +483,7 @@ async function connect() {
     reconnectAttempts = 0;
     lastError = '';
     void refreshModels();
+    void syncSitesStatus();
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let pending = '';
@@ -790,6 +849,9 @@ chrome.runtime.onConnect.addListener((port) => {
   }
   connect(); // a tab just appeared, or the worker just woke
   connectBridge();
+  if (port.name === 'aipass-tab' || port.name === 'vertex-tab') {
+    void syncSitesStatus();
+  }
   port.onMessage.addListener(() => {});
   
   port.onDisconnect.addListener(() => {
@@ -802,19 +864,30 @@ chrome.runtime.onConnect.addListener((port) => {
     } else if (port.name === 'aipass-tab' && port.sender?.tab?.id != null) {
       tabCoordinator.removeTab(port.sender.tab.id);
     }
+    if (port.name === 'aipass-tab' || port.name === 'vertex-tab') {
+      void syncSitesStatus();
+    }
   });
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if ((changeInfo.status === 'complete' || changeInfo.url) && (isAipassUrl(tab?.url) || isVertexUrl(tab?.url))) {
+    void syncSitesStatus();
+  }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabCoordinator.removeTab(tabId);
   vertexPorts.delete(tabId);
+  void syncSitesStatus();
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'from-page') {
     const p = msg.payload;
 
-    // Translate legacy p.kind to Protocol v2 p.type and route through postBridge()
+    // Translate legacy p.kind to Protocol v2 p.type when local bridgeConnected,
+    // otherwise post directly to Cloudflare Worker /ext/<kind> endpoints.
     if (p.kind === 'chunk' || p.kind === 'done' || p.kind === 'error' || p.kind === 'loader') {
       const translated = { ...p };
       if (p.kind === 'chunk') translated.type = 'STREAM_CHUNK';
@@ -827,17 +900,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         jobTabs.delete(p.jobId);
       }
 
+      const sendOutcome = () => (bridgeConnected ? postBridge(translated) : post(`/ext/${p.kind}`, p));
+
       // For error, preserve retry logic
       if (p.kind === 'error') {
         void retryAfterCloudflare(p.jobId, p.message).then((retried) => {
           if (!retried) {
-            postBridge(translated);
+            void sendOutcome();
           }
         });
         return;
       }
 
-      postBridge(translated);
+      void sendOutcome();
       return;
     }
 
@@ -855,6 +930,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         } else {
           siteModels.aipass = p.models.map((m) => ({ ...m, provider: m.provider || 'AiPASS' }));
         }
+        void syncSitesStatus();
       }
       postBridge(p);
     }

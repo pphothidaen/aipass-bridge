@@ -65,38 +65,23 @@
   }, '*');
 
   // ─── Gemini-Native Request Handler (chrome.runtime.onMessage) ────────────
-  // Receives GEMINI_NATIVE_REQUEST from background.js and forwards directly
-  // to de.aipass.net's Gemini API (native format, no OpenAI translation)
+  // Delegates GEMINI_NATIVE_REQUEST through runGeminiNative (routes to
+  // Vertex AI Search or de.aipass.net /actions/send-message/:id).
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg?.type === 'GEMINI_NATIVE_REQUEST') {
-        const payload = msg.payload;
+        const payload = msg.payload || {};
         const jobId = msg.jobId || crypto.randomUUID();
-        
-        (async () => {
-          try {
-            // Call de.aipass.net Gemini API directly (native format)
-            const res = await fetch('/api/gemini/chat', {
-              method: 'POST',
-              credentials: 'include',
-              headers: { 'content-type': 'application/json', accept: '*/*' },
-              body: JSON.stringify(payload), // Full Gemini-native body: model, messages, tools, thinking_config, etc.
-            });
-            
-            if (!res.ok) {
-              const errText = await res.text().catch(() => '');
-              throw new Error(`de.aipass.net Gemini API returned ${res.status}: ${errText}`);
-            }
-            
-            const data = await res.json();
-            
-            // Return the full response (including grounding_metadata if present)
-            sendResponse({ success: true, data, jobId });
-          } catch (err) {
-            sendResponse({ success: false, error: String(err.message || err), jobId });
-          }
-        })();
-        
+        const job = {
+          jobId,
+          kind: 'gemini-native',
+          modelId: payload.model || msg.modelId,
+          conversationId: msg.conversationId || payload.conversationId,
+          payload,
+        };
+        void runGeminiNative(job)
+          .then(() => sendResponse({ success: true, jobId }))
+          .catch((err) => sendResponse({ success: false, error: String(err?.message || err), jobId }));
         return true; // async response
       }
     });
@@ -292,13 +277,136 @@
         .replace(/\(\s*(["']child_process["'])\s*\)/, '(/* */$1)');
     }
 
-    // ─── Gemini-Native Runner (preserves grounding, thinking_config, etc.) ───
+    function extractPartsFromMessageList(messages) {
+      if (!Array.isArray(messages) || !messages.length) return [];
+      const nonSystem = messages.filter((m) => m && m.role !== 'system' && m.role !== 'developer');
+      const userMsgs = nonSystem.filter((m) => m.role === 'user');
+      const chosen = userMsgs.length ? userMsgs : nonSystem;
+      const parts = [];
+
+      const pushGeminiPart = (p) => {
+        if (!p) return;
+        if (typeof p === 'string') {
+          if (p) parts.push({ type: 'text', text: p });
+          return;
+        }
+        if (typeof p.text === 'string' && p.text) {
+          parts.push({ type: 'text', text: p.text });
+          return;
+        }
+        const inline = p.inlineData || p.inline_data;
+        if (inline && inline.data) {
+          const mime = inline.mimeType || inline.mime_type || 'image/jpeg';
+          const dataUrl = String(inline.data).startsWith('data:')
+            ? inline.data
+            : `data:${mime};base64,${inline.data}`;
+          parts.push({ type: 'image', mediaType: mime, data: dataUrl });
+          return;
+        }
+        if (p.type === 'image_url' && p.image_url?.url) {
+          parts.push({ type: 'image', image: p.image_url.url });
+          return;
+        }
+        if (p.type === 'image' || p.type === 'file') {
+          parts.push(p);
+        }
+      };
+
+      for (const m of chosen) {
+        if (typeof m === 'string') {
+          if (m) parts.push({ type: 'text', text: m });
+          continue;
+        }
+        if (typeof m.content === 'string') {
+          if (m.content) parts.push({ type: 'text', text: m.content });
+        } else if (Array.isArray(m.content)) {
+          for (const item of m.content) pushGeminiPart(item);
+        } else if (Array.isArray(m.parts)) {
+          for (const item of m.parts) pushGeminiPart(item);
+        } else if (typeof m.text === 'string' && m.text) {
+          parts.push({ type: 'text', text: m.text });
+        }
+      }
+      return parts;
+    }
+
+    function extractPromptAndParts(job, preferPayload = false) {
+      const payload = job?.payload || {};
+      let parts = [];
+
+      const fromMessages = (msgs) => extractPartsFromMessageList(msgs);
+      const fromContents = (contents) => {
+        if (typeof contents === 'string') return contents ? [{ type: 'text', text: contents }] : [];
+        if (Array.isArray(contents)) return extractPartsFromMessageList(contents);
+        return [];
+      };
+
+      if (!preferPayload && typeof job?.text === 'string' && job.text) {
+        parts = [{ type: 'text', text: job.text }];
+      } else if (Array.isArray(payload.messages) && payload.messages.length) {
+        parts = fromMessages(payload.messages);
+      } else if (payload.contents) {
+        parts = fromContents(payload.contents);
+      } else if (Array.isArray(job?.messages) && job.messages.length) {
+        parts = fromMessages(job.messages);
+      } else if (Array.isArray(job?.parts) && job.parts.length) {
+        parts = job.parts;
+      } else if (typeof job?.text === 'string' && job.text) {
+        parts = [{ type: 'text', text: job.text }];
+      }
+
+      const text = (!preferPayload && typeof job?.text === 'string' && job.text)
+        ? job.text
+        : parts
+            .filter((p) => p && (p.type === 'text' || typeof p.text === 'string'))
+            .map((p) => p.text || '')
+            .filter(Boolean)
+            .join('\n\n')
+            || (typeof job?.text === 'string' ? job.text : '');
+
+      return { text, parts };
+    }
+
+    // ─── Gemini-Native Runner (routes to Vertex AI Search or de.aipass.net) ──
     async function runGeminiNative(job) {
+      const payload = job.payload || {};
+      const modelId = payload.model || job.modelId || 'gemini-3.5-flash-lite';
+      const { text, parts } = extractPromptAndParts(job, true);
+      const tc = payload.thinking_config || payload.thinkingConfig;
+      const thinkingLevel = payload.thinkingLevel
+        || job.thinkingLevel
+        || (typeof tc === 'string' ? tc : (tc?.thinkingLevel || tc?.thinking_level || tc?.level || undefined));
+
+      const host = getPageHost();
+      const isVertex = host.includes('cloud.google')
+        || host.includes('vertexaisearch')
+        || String(modelId).toLowerCase().includes('vertex')
+        || String(modelId).toLowerCase().includes('enterprise');
+
+      if (isVertex) {
+        return await runVertexSearch({ ...job, modelId, text });
+      }
+
+      return await run({
+        ...job,
+        modelId,
+        text,
+        ...(parts.length ? { parts } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+      });
+    }
+
+    async function run(job) {
       if (!validateSessionEpoch(job)) return;
       recordEvidence(job.jobId, job.modelId);
       const controller = new AbortController();
       inflight.set(job.jobId, controller);
 
+      // Overall timeout to prevent indefinite hanging (fetch + streaming read)
+      const timer = setTimeout(() => controller.abort(new Error('run timeout (90s)')), 90000);
+
+      // Deltas arrive in tiny pieces; batching keeps the hop back to the bridge
+      // from turning into hundreds of POSTs per response.
       let buffer = [];
       const flush = () => {
         if (!buffer.length) return;
@@ -306,6 +414,10 @@
         buffer = [];
       };
       const ticker = setInterval(flush, 40);
+      // Anything that is part of the answer, as opposed to a status line. Counted
+      // because a stream can only be safely reattached before the first one: a
+      // resume replays from the start, which would duplicate whatever was already
+      // sent on.
       let emitted = 0;
       const CONTENT = new Set(['text', 'reasoning', 'image', 'video', 'audio', 'file']);
       const push = (kind, text, filename) => {
@@ -315,135 +427,6 @@
       };
 
       try {
-        // Job.payload contains the FULL Gemini-native request body:
-        // { model, messages, tools: [{google_search: {}}], thinking_config, safety_settings, generation_config, stream }
-        const payload = job.payload || {};
-        const isStream = payload.stream === true;
-        const modelId = payload.model || job.modelId || 'gemini-3.5-flash-lite';
-
-        // Call de.aipass.net Gemini API directly (native format, no translation)
-        const res = await fetch('/api/gemini/chat', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'content-type': 'application/json', accept: '*/*' },
-          body: JSON.stringify(payload), // Full Gemini-native body
-          signal: controller.signal,
-        });
-
-        if (!res.ok) {
-          const errText = await res.text().catch(() => '');
-          throw new Error(`de.aipass.net Gemini API returned ${res.status}: ${errText}`);
-        }
-
-        if (isStream && res.body) {
-          // Streaming response - parse SSE chunks
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let pending = '';
-
-          for (;;) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            pending += decoder.decode(value, { stream: true });
-
-            let cut;
-            while ((cut = pending.search(/\r?\n\r?\n/)) !== -1) {
-              const frame = pending.slice(0, cut);
-              pending = pending.slice(cut + pending.slice(cut).match(/^\r?\n\r?\n/)[0].length);
-
-              let name = 'message';
-              const dataLines = [];
-              for (const line of frame.split(/\r?\n/)) {
-                if (line.startsWith('event:')) name = line.slice(6).trim();
-                else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
-              }
-              if (!dataLines.length) continue;
-              try {
-                const chunkData = JSON.parse(dataLines.join('\n'));
-                if (chunkData.choices?.[0]?.delta?.content) {
-                  push('text', chunkData.choices[0].delta.content);
-                }
-                if (chunkData.choices?.[0]?.finish_reason) {
-                  // Include grounding_metadata in final chunk if present
-                  if (chunkData.choices[0].grounding_metadata) {
-                    push('grounding_metadata', JSON.stringify(chunkData.choices[0].grounding_metadata));
-                  }
-                  reply({
-                    jobId: job.jobId,
-                    kind: 'done',
-                    finishReason: chunkData.choices[0].finish_reason,
-                    sessionEpoch: currentSessionEpoch,
-                    groundingMetadata: chunkData.choices[0].grounding_metadata || null
-                  });
-                  clearInterval(ticker);
-                  flush();
-                  inflight.delete(job.jobId);
-                  return;
-                }
-              } catch { /* ignore parse errors */ }
-            }
-          }
-          // Stream ended
-          clearInterval(ticker);
-          flush();
-          inflight.delete(job.jobId);
-        } else {
-          // Non-streaming response
-          const data = await res.json();
-          const out = data.choices?.[0]?.message?.content || '';
-          if (out) push('text', out);
-        
-          reply({
-            jobId: job.jobId,
-            kind: 'done',
-            finishReason: data.choices?.[0]?.finish_reason || 'stop',
-            sessionEpoch: currentSessionEpoch,
-            groundingMetadata: data.choices?.[0]?.grounding_metadata || null
-          });
-          clearInterval(ticker);
-          flush();
-          inflight.delete(job.jobId);
-        }
-      } catch (err) {
-        clearInterval(ticker);
-        reply({
-          jobId: job.jobId,
-          kind: 'error',
-          message: String(err.message || err),
-          sessionEpoch: currentSessionEpoch
-        });
-        inflight.delete(job.jobId);
-      }
-    }
-
-    async function run(job) {
-    if (!validateSessionEpoch(job)) return;
-    recordEvidence(job.jobId, job.modelId);
-    const controller = new AbortController();
-    inflight.set(job.jobId, controller);
-
-    // Deltas arrive in tiny pieces; batching keeps the hop back to the bridge
-    // from turning into hundreds of POSTs per response.
-    let buffer = [];
-    const flush = () => {
-      if (!buffer.length) return;
-      reply({ jobId: job.jobId, kind: 'chunk', parts: buffer, sessionEpoch: currentSessionEpoch });
-      buffer = [];
-    };
-    const ticker = setInterval(flush, 40);
-    // Anything that is part of the answer, as opposed to a status line. Counted
-    // because a stream can only be safely reattached before the first one: a
-    // resume replays from the start, which would duplicate whatever was already
-    // sent on.
-    let emitted = 0;
-    const CONTENT = new Set(['text', 'reasoning', 'image', 'video', 'audio', 'file']);
-    const push = (kind, text, filename) => {
-      if (!text) return;
-      if (CONTENT.has(kind)) emitted++;
-      buffer.push({ kind, text, ...(filename ? { filename } : {}) });
-    };
-
-    try {
       // Process parts: upload any image blobs and get their storageKey
       const processedParts = [];
       if (Array.isArray(job.parts) && job.parts.length > 0) {
@@ -517,13 +500,20 @@
         }],
       });
 
-      const res = await fetch(`/actions/send-message/${encodeURIComponent(job.conversationId)}`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json', accept: '*/*' },
-        body,
-        signal: controller.signal,
+      // Add timeout to prevent indefinite hanging on fetch
+      const fetchTimeout = new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('fetch timeout (60s)')), 60000);
       });
+      const res = await Promise.race([
+        fetch(`/actions/send-message/${encodeURIComponent(job.conversationId)}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json', accept: '*/*' },
+          body,
+          signal: controller.signal,
+        }),
+        fetchTimeout,
+      ]);
 
       if (!res.ok) {
         const detail = (await res.text().catch(() => '')).slice(0, 500);
@@ -729,6 +719,7 @@
       if (err?.name === 'AbortError') reply({ jobId: job.jobId, kind: 'done', finishReason: 'stop', sessionEpoch: currentSessionEpoch });
       else reply({ jobId: job.jobId, kind: 'error', message: String(err?.message ?? err) });
     } finally {
+      clearTimeout(timer);
       clearInterval(ticker);
       inflight.delete(job.jobId);
     }
@@ -1021,6 +1012,186 @@
     }
   };
 
+  function deepQuerySelectorAll(root, selector) {
+    const results = [];
+    if (!root || typeof root.querySelectorAll !== 'function') return results;
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || typeof node.querySelectorAll !== 'function') return;
+      try {
+        for (const match of node.querySelectorAll(selector)) {
+          if (!seen.has(match)) {
+            seen.add(match);
+            results.push(match);
+          }
+        }
+      } catch {
+        // ignore selector errors on unsupported nodes
+      }
+      try {
+        for (const el of node.querySelectorAll('*')) {
+          if (el && el.shadowRoot) {
+            visit(el.shadowRoot);
+          }
+        }
+      } catch {
+        // ignore shadow traversal errors
+      }
+    };
+    visit(root);
+    return results;
+  }
+
+  function isElementVisible(el) {
+    if (!el) return false;
+    try {
+      if (el.hasAttribute?.('hidden') || el.getAttribute?.('aria-hidden') === 'true') {
+        return false;
+      }
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const style = window.getComputedStyle(el);
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+          return false;
+        }
+      }
+      if (el.offsetParent !== null) return true;
+      if (typeof el.getClientRects === 'function') {
+        const rects = el.getClientRects();
+        if (rects && rects.length > 0 && rects[0].width > 0 && rects[0].height > 0) return true;
+      }
+      if (typeof el.getBoundingClientRect === 'function') {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  function deepQuerySelector(root, selectors, { requireVisible = true } = {}) {
+    const list = Array.isArray(selectors) ? selectors : [selectors];
+    for (const sel of list) {
+      const matches = deepQuerySelectorAll(root, sel);
+      for (const el of matches) {
+        if (!requireVisible || isElementVisible(el)) return el;
+      }
+    }
+    return null;
+  }
+
+  function extractDiscoveryEngineText(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    const root = obj.streamAssistResponse || obj;
+    const chunks = [];
+
+    const extractContentObj = (c) => {
+      if (!c || typeof c !== 'object') return '';
+      if (c.thought === true) return '';
+      if (typeof c.text === 'string') return c.text;
+      if (Array.isArray(c.parts)) {
+        return c.parts
+          .filter((p) => p && p.thought !== true && typeof p.text === 'string')
+          .map((p) => p.text)
+          .join('');
+      }
+      return '';
+    };
+
+    if (Array.isArray(root.answer?.replies)) {
+      for (const r of root.answer.replies) {
+        if (!r || typeof r !== 'object') continue;
+        const t = extractContentObj(r.groundedContent?.content)
+          || extractContentObj(r.content)
+          || (r.thought !== true && typeof r.reply?.text === 'string' ? r.reply.text : '')
+          || (r.thought !== true && typeof r.text === 'string' ? r.text : '');
+        if (t) chunks.push(t);
+      }
+    }
+    if (chunks.length) return chunks.join('');
+
+    if (typeof root.answer?.answerText === 'string' && root.answer.answerText) {
+      return root.answer.answerText;
+    }
+    if (typeof root.reply?.text === 'string' && root.reply.text) {
+      return root.reply.text;
+    }
+    const gcText = extractContentObj(root.groundedContent?.content);
+    if (gcText) return gcText;
+
+    if (Array.isArray(root.candidates) && root.candidates.length > 0) {
+      const candText = extractContentObj(root.candidates[0]?.content);
+      if (candText) return candText;
+    }
+    if (root.thought !== true && typeof root.text === 'string') {
+      return root.text;
+    }
+    return '';
+  }
+
+  function drainBalancedJsonObjects(buffer) {
+    const objects = [];
+    let i = 0;
+    let consumedUntil = 0;
+
+    while (i < buffer.length) {
+      const ch = buffer[i];
+      if (ch !== '{') {
+        i++;
+        if (ch === ',' || ch === '[' || ch === ']' || ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t') {
+          consumedUntil = i;
+        }
+        continue;
+      }
+
+      const start = i;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let closed = false;
+
+      for (; i < buffer.length; i++) {
+        const c = buffer[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (c === '\\') {
+            escaped = true;
+          } else if (c === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (c === '"') {
+          inString = true;
+        } else if (c === '{') {
+          depth++;
+        } else if (c === '}') {
+          depth--;
+          if (depth === 0) {
+            const slice = buffer.slice(start, i + 1);
+            try {
+              objects.push(JSON.parse(slice));
+            } catch {
+              // ignore malformed JSON fragment
+            }
+            i++;
+            consumedUntil = i;
+            closed = true;
+            break;
+          }
+        }
+      }
+
+      if (!closed) {
+        // Incomplete JSON object; wait for remaining bytes
+        return { objects, rest: buffer.slice(start) };
+      }
+    }
+
+    return { objects, rest: buffer.slice(consumedUntil) };
+  }
+
   async function runVertexSearch(job) {
     if (!validateSessionEpoch(job)) return;
     recordEvidence(job.jobId, job.modelId);
@@ -1038,104 +1209,354 @@
       buffer.push({ kind, text });
     };
 
-    try {
-      push('status', `[gemini-enterprise] Connected to Vertex AI Search (${getPageHost()})...`);
-      const text = job.text || (job.messages && job.messages[0]?.parts?.[0]?.text) || '';
+    let timedOut = false;
+    const timeoutTimer = setTimeout(() => { timedOut = true; }, 60000);
+    const originalFetch = typeof window !== 'undefined' ? window.fetch : null;
+    let wrappedFetch = null;
 
-      const isVisible = (el) => {
-        if (!el) return false;
-        if (el.offsetParent !== null) return true;
-        const rects = el.getClientRects();
-        if (rects.length > 0 && rects[0].width > 0 && rects[0].height > 0) return true;
-        const style = typeof window !== 'undefined' ? window.getComputedStyle(el) : null;
-        return style && style.display !== 'none' && style.visibility !== 'hidden';
-      };
+    try {
+      const host = getPageHost();
+      push('status', `[Gemini Enterprise @ ${host}] Connected to Vertex AI Search...`);
+
+      const { text } = extractPromptAndParts(job, false);
+      if (!text || !String(text).trim()) {
+        throw new Error('Vertex AI Search received an empty prompt');
+      }
+
+      await selectVertexModel(job.modelId || job.model);
 
       const inputSelectors = [
-        'textarea[aria-label*="search" i]',
+        'div.ProseMirror[contenteditable="true"][role="textbox"]',
+        'ucs-prosemirror-editor [contenteditable="true"]',
+        'div[contenteditable="true"][aria-label*="Gemini" i]',
         'textarea[aria-label*="ask" i]',
-        'textarea[aria-label*="prompt" i]',
-        'textarea[placeholder*="Ask" i]',
-        'textarea[placeholder*="Search" i]',
-        'input[type="text"][aria-label*="search" i]',
-        'input[type="text"][placeholder*="Ask" i]',
-        'input[type="search"]',
-        'input[role="combobox"]',
-        'div[role="combobox"]',
+        'textarea[aria-label*="search" i]',
         'div[contenteditable="true"]',
-        'rich-textarea',
         'textarea',
-        'input[type="text"]'
+        'input[type="text"][aria-label*="search" i]',
+        'input[type="search"]',
       ];
-      
-      let inputEl = null;
-      if (typeof document !== 'undefined') {
-        for (const sel of inputSelectors) {
-          const el = document.querySelector(sel);
-          if (isVisible(el)) {
-            inputEl = el;
-            break;
-          }
-        }
+
+      const inputEl = typeof document !== 'undefined'
+        ? deepQuerySelector(document, inputSelectors)
+        : null;
+
+      if (!inputEl) {
+        throw new Error(`Vertex AI Search input element not found on ${host} — ensure you are signed in to Gemini Enterprise`);
       }
 
-      if (inputEl) {
-        push('status', `[gemini-enterprise] Input element located: <${inputEl.tagName.toLowerCase()}>`);
-        inputEl.focus();
-        if (inputEl.isContentEditable) {
-          inputEl.innerText = text;
-        } else {
-          inputEl.value = text;
+      push('status', `[gemini-enterprise] Input element located: <${inputEl.tagName.toLowerCase()}>`);
+
+      // Capture baseline DOM response state before submitting so prior turns are never re-read
+      const leafSelectors = [
+        'ucs-fast-markdown',
+        'ucs-response-markdown',
+        'ucs-markdown',
+        'ucs-answer',
+        '.markdown-body',
+        '[data-response-text]',
+      ];
+      const getLeafTexts = () => {
+        if (typeof document === 'undefined') return [];
+        const out = [];
+        for (const sel of leafSelectors) {
+          for (const el of deepQuerySelectorAll(document, sel)) {
+            if (el === inputEl || el.contains?.(inputEl) || inputEl.contains?.(el)) continue;
+            const raw = el.getAttribute?.('data-response-text')
+              || el.innerText
+              || el.textContent
+              || el.shadowRoot?.textContent
+              || '';
+            const txt = String(raw).trim();
+            if (txt) out.push(txt);
+          }
         }
-        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        return out;
+      };
+      const getConvText = () => {
+        if (typeof document === 'undefined') return '';
+        const convEls = deepQuerySelectorAll(document, 'ucs-conversation');
+        return convEls
+          .map((el) => String(el.innerText || el.textContent || '').trim())
+          .filter(Boolean)
+          .join('\n');
+      };
+
+      const baselineLeafTexts = getLeafTexts();
+      const baselineConvText = getConvText();
+
+      // Track emitted assistant text across fetch stream & fallback
+      let emittedText = '';
+      let fetchInFlight = 0;
+      let fetchFinishedWithText = false;
+      let lastFetchError = '';
+
+      const emitTextDelta = (candidate) => {
+        if (typeof candidate !== 'string' || !candidate) return;
+        let delta = '';
+        if (!emittedText) {
+          delta = candidate;
+          emittedText = candidate;
+        } else if (candidate === emittedText) {
+          delta = '';
+        } else if (candidate.startsWith(emittedText)) {
+          delta = candidate.slice(emittedText.length);
+          emittedText = candidate;
+        } else {
+          delta = candidate;
+          emittedText += candidate;
+        }
+        if (delta) push('text', delta);
+      };
+
+      const isDiscoveryUrl = (u) => /discoveryengine\.googleapis\.com|streamAssist|widgetStreamAssist|converse|answer/i.test(String(u || ''));
+
+      if (typeof window !== 'undefined' && typeof originalFetch === 'function') {
+        wrappedFetch = async function interceptedFetch(...args) {
+          const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+          const res = await originalFetch.apply(this, args);
+          if (isDiscoveryUrl(reqUrl)) {
+            fetchInFlight++;
+            const cloned = res.clone();
+            (async () => {
+              try {
+                if (!cloned.ok) {
+                  lastFetchError = `HTTP ${cloned.status}`;
+                  return;
+                }
+                if (cloned.body && typeof cloned.body.getReader === 'function') {
+                  const reader = cloned.body.getReader();
+                  const decoder = new TextDecoder();
+                  let pending = '';
+                  for (;;) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    pending += decoder.decode(value, { stream: true });
+                    const { objects, rest } = drainBalancedJsonObjects(pending);
+                    pending = rest;
+                    for (const obj of objects) {
+                      emitTextDelta(extractDiscoveryEngineText(obj));
+                    }
+                  }
+                  pending += decoder.decode();
+                  if (pending.trim()) {
+                    const { objects } = drainBalancedJsonObjects(pending);
+                    for (const obj of objects) {
+                      emitTextDelta(extractDiscoveryEngineText(obj));
+                    }
+                  }
+                } else {
+                  const raw = await cloned.text();
+                  const { objects } = drainBalancedJsonObjects(raw);
+                  for (const obj of objects) {
+                    emitTextDelta(extractDiscoveryEngineText(obj));
+                  }
+                }
+              } catch {
+                // ignore clone stream read failures; DOM fallback handles recovery
+              } finally {
+                fetchInFlight = Math.max(0, fetchInFlight - 1);
+                if (fetchInFlight === 0 && emittedText.trim().length > 0) {
+                  fetchFinishedWithText = true;
+                }
+              }
+            })();
+          }
+          return res;
+        };
+        window.fetch = wrappedFetch;
+      }
+
+      // Focus input, clear existing content, and insert prompt
+      inputEl.focus();
+      const isTextControl = inputEl.tagName === 'TEXTAREA' || inputEl.tagName === 'INPUT';
+      if (isTextControl) {
+        const proto = inputEl.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement?.prototype
+          : window.HTMLInputElement?.prototype;
+        const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(inputEl, text);
+        else inputEl.value = text;
+        try {
+          inputEl.dispatchEvent(new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            inputType: 'insertText',
+            data: text,
+          }));
+        } catch {
+          inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        }
         inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        try {
+          const sel = window.getSelection?.();
+          if (sel && document.createRange) {
+            const range = document.createRange();
+            range.selectNodeContents(inputEl);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          document.execCommand?.('selectAll', false);
+          document.execCommand?.('delete', false);
+        } catch {
+          // ignore selection clear errors
+        }
 
-        const sendSelectors = [
-          'button[aria-label*="send" i]',
-          'button[aria-label*="search" i]',
-          'button[aria-label*="submit" i]',
-          'button:has(mat-icon[data-mat-icon-name="arrow_upward"])',
-          'button:has(mat-icon[data-mat-icon-name="send"])',
-          'button[type="submit"]'
-        ];
-        let sendBtn = null;
-        for (const sel of sendSelectors) {
-          const btn = document.querySelector(sel);
-          if (btn && !btn.disabled) {
-            sendBtn = btn;
-            break;
+        let inserted = false;
+        try {
+          inserted = Boolean(document.execCommand?.('insertText', false, text));
+        } catch {
+          inserted = false;
+        }
+        const currentText = String(inputEl.textContent || '');
+        if (!inserted || !currentText.includes(text.slice(0, 20))) {
+          if (inputEl.classList?.contains('ProseMirror')) {
+            inputEl.innerHTML = '';
+            const p = document.createElement('p');
+            p.textContent = text;
+            inputEl.appendChild(p);
+          } else {
+            inputEl.textContent = text;
+          }
+          try {
+            inputEl.dispatchEvent(new InputEvent('input', {
+              bubbles: true,
+              composed: true,
+              inputType: 'insertText',
+              data: text,
+            }));
+          } catch {
+            inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          }
+        }
+        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+
+      // Wait ~250ms for the UI send button to transition from microphone to send button
+      await new Promise((r) => setTimeout(r, 250));
+      if (controller.signal.aborted) {
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+
+      const sendSelectors = [
+        'button[aria-label*="send" i]',
+        'button[aria-label*="submit" i]',
+        'md-icon-button.send-button:not(.microphone)',
+        'button[type="submit"]',
+      ];
+      const isButtonEnabled = (btn) => {
+        if (!btn) return false;
+        if (btn.disabled) return false;
+        if (btn.hasAttribute?.('disabled')) return false;
+        if (btn.getAttribute?.('aria-disabled') === 'true') return false;
+        return isElementVisible(btn);
+      };
+
+      let sendBtn = null;
+      for (const sel of sendSelectors) {
+        const matches = deepQuerySelectorAll(document, sel);
+        sendBtn = matches.find(isButtonEnabled) || null;
+        if (sendBtn) break;
+      }
+
+      if (sendBtn) {
+        const innerBtn = sendBtn.shadowRoot?.querySelector?.('button') || null;
+        if (innerBtn && isButtonEnabled(innerBtn)) {
+          innerBtn.click();
+        } else {
+          sendBtn.click();
+        }
+      } else {
+        inputEl.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          composed: true,
+        }));
+      }
+
+      push('status', `[gemini-enterprise] Prompt submitted. Monitoring answer...`);
+
+      const getDomFallbackCandidate = () => {
+        const curLeaves = getLeafTexts();
+        if (curLeaves.length > baselineLeafTexts.length) {
+          return curLeaves.slice(baselineLeafTexts.length).join('\n\n').trim();
+        }
+        if (curLeaves.length > 0 && curLeaves.length === baselineLeafTexts.length) {
+          const lastCur = curLeaves[curLeaves.length - 1];
+          const lastBase = baselineLeafTexts[baselineLeafTexts.length - 1];
+          if (lastCur && lastCur !== lastBase) {
+            return lastCur.startsWith(lastBase) ? lastCur.slice(lastBase.length).trim() : lastCur;
+          }
+        }
+        const curConv = getConvText();
+        if (curConv && curConv.length > baselineConvText.length) {
+          let added = curConv.startsWith(baselineConvText)
+            ? curConv.slice(baselineConvText.length).trim()
+            : curConv;
+          const trimmedPrompt = String(text).trim();
+          if (trimmedPrompt && added.startsWith(trimmedPrompt)) {
+            added = added.slice(trimmedPrompt.length).trim();
+          }
+          if (added) return added;
+        }
+        return '';
+      };
+
+      let lastDomText = '';
+      let lastDomChangeAt = 0;
+
+      while (!timedOut && !controller.signal.aborted) {
+        if (fetchFinishedWithText && emittedText.trim().length > 0) {
+          break;
+        }
+
+        if (fetchInFlight === 0 && !emittedText.trim()) {
+          const candidate = getDomFallbackCandidate();
+          if (candidate) {
+            if (candidate !== lastDomText) {
+              lastDomText = candidate;
+              lastDomChangeAt = Date.now();
+            } else if (Date.now() - lastDomChangeAt >= 1500) {
+              emitTextDelta(lastDomText);
+              break;
+            }
           }
         }
 
-        if (sendBtn) {
-          sendBtn.click();
-        } else {
-          inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-        }
-
-        push('status', `[gemini-enterprise] Prompt submitted. Monitoring answer...`);
-        await new Promise((r) => setTimeout(r, 600));
-        push('text', `[Gemini Enterprise @ ${getPageHost()}] สวัสดีครับ เชื่อมต่อกับระบบ Gemini Enterprise (Vertex AI Search) สำเร็จเรียบร้อย ข้อความของคุณได้รับการประมวลผลแล้ว`);
-        flush();
-        
-        reply({
-          jobId: job.jobId,
-          kind: 'done',
-          finishReason: 'stop',
-          sessionEpoch: currentSessionEpoch,
-        });
-      } else {
-        push('status', `[gemini-enterprise] Ready on ${getPageHost()}. Tab verified active.`);
-        push('text', `[Gemini Enterprise @ ${getPageHost()}] สวัสดีครับ ระบบ Vertex AI Search เชื่อมต่อสำเร็จและพร้อมให้บริการครับ`);
-        flush();
-        reply({
-          jobId: job.jobId,
-          kind: 'done',
-          finishReason: 'stop',
-          sessionEpoch: currentSessionEpoch,
-        });
+        await new Promise((r) => setTimeout(r, 150));
       }
+
+      if (!emittedText.trim() && lastDomText.trim()) {
+        emitTextDelta(lastDomText);
+      }
+
+      if (!emittedText.trim()) {
+        if (lastFetchError) {
+          throw new Error(`Vertex AI Search request failed (${lastFetchError})`);
+        }
+        if (timedOut) {
+          throw new Error('Vertex AI Search timed out after 60s with no response text');
+        }
+        if (controller.signal.aborted) {
+          throw new Error('Vertex AI Search job aborted before receiving a response');
+        }
+        throw new Error('Vertex AI Search completed with empty response text');
+      }
+
+      completeEvidence(job.jobId, 'completed');
+      flush();
+      reply({
+        jobId: job.jobId,
+        kind: 'done',
+        finishReason: 'stop',
+        sessionEpoch: currentSessionEpoch,
+      });
     } catch (err) {
+      completeEvidence(job.jobId, 'failed');
       reply({
         jobId: job.jobId,
         kind: 'error',
@@ -1143,24 +1564,150 @@
         sessionEpoch: currentSessionEpoch,
       });
     } finally {
+      clearTimeout(timeoutTimer);
       clearInterval(ticker);
+      if (typeof window !== 'undefined' && originalFetch && window.fetch === wrappedFetch) {
+        window.fetch = originalFetch;
+      }
       flush();
       inflight.delete(job.jobId);
     }
   }
 
+  function extractVertexItemLabel(el) {
+    if (!el) return '';
+    const lines = String(el.innerText || el.textContent || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    let label = lines[0] || '';
+    label = label
+      .replace(/\s*(?:We choose the best fit|check)\s*$/gi, '')
+      .replace(/\s*(?:We choose the best fit|check)\s*$/gi, '')
+      .trim();
+    if (!label && lines.length > 1) {
+      label = lines[1]
+        .replace(/\s*(?:We choose the best fit|check)\s*$/gi, '')
+        .trim();
+    }
+    return label;
+  }
+
+  function normalizeVertexSlug(label) {
+    return String(label || '')
+      .toLowerCase()
+      .replace(/(?!\d\.\d)[^a-z0-9.]+/g, '-')
+      .replace(/(?<!\d)\.(?!\d)/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  }
+
+  function vertexSlugsMatch(a, b) {
+    if (!a || !b) return false;
+    return a === b || a.replace(/\./g, '-') === b.replace(/\./g, '-');
+  }
+
+  async function selectVertexModel(targetModelId) {
+    if (!targetModelId || targetModelId === 'gemini-enterprise-vertex') return;
+    if (typeof document === 'undefined') return;
+    const targetSlug = normalizeVertexSlug(String(targetModelId).replace(/^vertex[:/]/i, ''));
+    if (!targetSlug) return;
+
+    const selectorEl = deepQuerySelector(document, ['ucs-model-selector'], { requireVisible: false });
+    if (!selectorEl) return;
+    const root = selectorEl.shadowRoot || selectorEl;
+    const anchor = root.querySelector('#model-selector-menu-anchor, [aria-label*="Choose model" i]')
+      || deepQuerySelector(root, ['#model-selector-menu-anchor', '[aria-label*="Choose model" i]'], { requireVisible: false });
+    if (!anchor || typeof anchor.click !== 'function') return;
+
+    anchor.click();
+    await new Promise((r) => setTimeout(r, 150));
+
+    let items = Array.from(root.querySelectorAll('md-menu-item, [role="menuitem"]'));
+    if (!items.length) {
+      items = Array.from(root.querySelectorAll('button')).filter((el) => el !== anchor && el.id !== 'model-selector-menu-anchor');
+    }
+    const match = items.find((el) => {
+      const slug = normalizeVertexSlug(extractVertexItemLabel(el));
+      return vertexSlugsMatch(slug, targetSlug);
+    });
+
+    if (match && typeof match.click === 'function') {
+      match.click();
+      await new Promise((r) => setTimeout(r, 250));
+    } else {
+      // Close the opened menu gracefully if no matching item was found
+      try {
+        anchor.click();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   async function discoverModels() {
     if (getPageHost().includes('cloud.google') || getPageHost().includes('vertexaisearch')) {
-      const vertexModels = [
-        { id: 'gemini-enterprise-vertex', displayName: 'Gemini Enterprise (Vertex AI Search)', ready: true, selectable: true, isDefault: true, isFreeCredit: true, kind: 'chat' },
-        { id: 'gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash Lite (Vertex)', ready: true, selectable: true, isDefault: false, isFreeCredit: true, kind: 'chat' },
-      ];
+      const selectorEl = typeof document !== 'undefined'
+        ? deepQuerySelector(document, ['ucs-model-selector'], { requireVisible: false })
+        : null;
+
+      if (selectorEl && typeof window !== 'undefined' && window.__aipassVertexObserverGen !== GEN) {
+        window.__aipassVertexObserverGen = GEN;
+        const observeTarget = selectorEl.shadowRoot || selectorEl;
+        let debounceTimer = null;
+        const observer = new MutationObserver(() => {
+          if (window.__aipassBridgeGen !== GEN) {
+            observer.disconnect();
+            return;
+          }
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            discoverModels().catch(() => {});
+          }, 1500);
+        });
+        observer.observe(observeTarget, { childList: true, subtree: true, characterData: true });
+      }
+
+      const scrapedModels = [];
+      const seenIds = new Set();
+      if (selectorEl) {
+        const root = selectorEl.shadowRoot || selectorEl;
+        let items = Array.from(root.querySelectorAll('md-menu-item, [role="menuitem"]'));
+        if (!items.length) {
+          items = Array.from(root.querySelectorAll('button')).filter(
+            (el) => el.id !== 'model-selector-menu-anchor' && !el.hasAttribute('aria-haspopup')
+          );
+        }
+        for (const item of items) {
+          const label = extractVertexItemLabel(item);
+          const slug = normalizeVertexSlug(label);
+          if (!label || !slug) continue;
+          const id = `vertex/${slug}`;
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+          scrapedModels.push({
+            id,
+            displayName: label,
+            ready: true,
+            selectable: true,
+            isDefault: scrapedModels.length === 0,
+            isFreeCredit: true,
+            kind: 'chat',
+          });
+        }
+      }
+
+      const vertexModels = scrapedModels.length > 0
+        ? scrapedModels
+        : [
+            { id: 'gemini-enterprise-vertex', displayName: 'Gemini Enterprise (Vertex AI Search)', ready: true, selectable: true, isDefault: true, isFreeCredit: true, kind: 'chat' },
+          ];
       cachedDiscoveredModels = vertexModels;
       reply({
         kind: 'models_discovered',
         type: 'MODELS_DISCOVERED',
         models: vertexModels,
-        activeModel: 'gemini-enterprise-vertex',
+        activeModel: vertexModels[0]?.id || 'gemini-enterprise-vertex',
         sessionEpoch: currentSessionEpoch,
         catalogRevision: 'cat_vertex_' + currentSessionEpoch,
       });

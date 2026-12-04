@@ -23,7 +23,7 @@ function isCloudflare403(message) {
 }
 
 export class BridgeDO {
-  constructor() {
+  constructor({ getLegacyModels } = {}) {
     // SSE clients (extension connections) — like WebSocket pair in Gemini
     this.sseClients = new Map(); // clientId -> { id, write, closed }
     this.activeClient = null;    // current leader SSE client (single active bridge tab)
@@ -36,6 +36,8 @@ export class BridgeDO {
     this.protocolVersion = 0;
     this.enforcementMode = 'strict';
     this.catalogRevision = randomUUID();
+    // Optional fallback to legacy model cache for local dev (when dynamicModels is empty)
+    this.getLegacyModels = getLegacyModels ?? (() => []);
     // Monotonic epoch counter — incremented on every client add/remove
     // to prevent epoch collision when rapid reconnects occur in same millisecond.
     this.epochCounter = Date.now();
@@ -310,8 +312,10 @@ export class BridgeDO {
       err.code = 'extension_disconnected';
       throw err;
     }
-
-    const catalogEntry = this.dynamicModels.find((entry) => entry.id === model);
+    // Verify model against dynamicModels (Protocol v2) with fallback to legacy model cache
+    const catalogEntry = this.dynamicModels.length
+      ? this.dynamicModels.find((entry) => entry.id === model)
+      : this.getLegacyModels().find((entry) => entry.id === model);
     if (!catalogEntry || catalogEntry.ready === false || catalogEntry.selectable === false) {
       throw Object.assign(new Error(`Model unverified: ${model}`), { code: 'model_unverified' });
     }
@@ -390,7 +394,11 @@ export class BridgeDO {
       throw Object.assign(new Error('Extension not connected'), { code: 'extension_disconnected' });
     }
     const model = String(job.modelId ?? '');
-    const catalogEntry = this.dynamicModels.find((entry) => entry.id === model);
+    // Verify model against dynamicModels (Protocol v2) with fallback to legacy model cache
+    // This allows local dev to work without requiring active de.aipass.net tab
+    const catalogEntry = this.dynamicModels.length
+      ? this.dynamicModels.find((entry) => entry.id === model)
+      : this.getLegacyModels().find((entry) => entry.id === model);
     if (!catalogEntry || catalogEntry.ready === false || catalogEntry.selectable === false) {
       throw Object.assign(new Error(`Model unverified: ${model}`), { code: 'model_unverified' });
     }
@@ -443,7 +451,9 @@ export class BridgeDO {
         const geminiPayload = BridgeDO.buildGeminiNativePayload(job, model, requestId);
         this.sendToClient(this.activeClient, ProtocolV2.EXECUTE_REQUEST, {
           requestId,
+          jobId: requestId,  // page.js expects jobId for inflight tracking
           sessionEpoch,
+          kind: 'gemini-native',  // page.js routes to runGeminiNative based on kind
           payload: geminiPayload,
         });
       } catch (error) {

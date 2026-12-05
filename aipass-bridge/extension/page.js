@@ -1282,169 +1282,6 @@
           .join('\n');
       };
 
-      const baselineLeafTexts = getLeafTexts();
-      const baselineConvText = getConvText();
-
-      // Track emitted assistant text across fetch stream & fallback
-      let emittedText = '';
-      let fetchInFlight = 0;
-      let fetchFinishedWithText = false;
-      let lastFetchError = '';
-
-      const emitTextDelta = (candidate) => {
-        if (typeof candidate !== 'string' || !candidate) return;
-        let delta = '';
-        if (!emittedText) {
-          delta = candidate;
-          emittedText = candidate;
-        } else if (candidate === emittedText) {
-          delta = '';
-        } else if (candidate.startsWith(emittedText)) {
-          delta = candidate.slice(emittedText.length);
-          emittedText = candidate;
-        } else {
-          delta = candidate;
-          emittedText += candidate;
-        }
-        if (delta) push('text', delta);
-      };
-
-      const isDiscoveryUrl = (u) => /discoveryengine\.googleapis\.com|streamAssist|widgetStreamAssist|converse|answer/i.test(String(u || ''));
-
-      if (typeof window !== 'undefined' && typeof originalFetch === 'function') {
-        wrappedFetch = async function interceptedFetch(...args) {
-          const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
-          const res = await originalFetch.apply(this, args);
-          if (isDiscoveryUrl(reqUrl)) {
-            fetchInFlight++;
-            const cloned = res.clone();
-            (async () => {
-              try {
-                if (!cloned.ok) {
-                  lastFetchError = `HTTP ${cloned.status}`;
-                  return;
-                }
-                if (cloned.body && typeof cloned.body.getReader === 'function') {
-                  const reader = cloned.body.getReader();
-                  const decoder = new TextDecoder();
-                  let pending = '';
-                  for (;;) {
-                    const { value, done } = await reader.read();
-                    if (done) break;
-                    pending += decoder.decode(value, { stream: true });
-                    const { objects, rest } = drainBalancedJsonObjects(pending);
-                    pending = rest;
-                    for (const obj of objects) {
-                      emitTextDelta(extractDiscoveryEngineText(obj));
-                    }
-                  }
-                  pending += decoder.decode();
-                  if (pending.trim()) {
-                    const { objects } = drainBalancedJsonObjects(pending);
-                    for (const obj of objects) {
-                      emitTextDelta(extractDiscoveryEngineText(obj));
-                    }
-                  }
-                } else {
-                  const raw = await cloned.text();
-                  const { objects } = drainBalancedJsonObjects(raw);
-                  for (const obj of objects) {
-                    emitTextDelta(extractDiscoveryEngineText(obj));
-                  }
-                }
-              } catch {
-                // ignore clone stream read failures; DOM fallback handles recovery
-              } finally {
-                fetchInFlight = Math.max(0, fetchInFlight - 1);
-                if (fetchInFlight === 0 && emittedText.trim().length > 0) {
-                  fetchFinishedWithText = true;
-                }
-              }
-            })();
-          }
-          return res;
-        };
-        window.fetch = wrappedFetch;
-      }
-
-      // Focus input, clear existing content, and insert prompt
-      inputEl.focus();
-      const isTextControl = inputEl.tagName === 'TEXTAREA' || inputEl.tagName === 'INPUT';
-      if (isTextControl) {
-        const proto = inputEl.tagName === 'TEXTAREA'
-          ? window.HTMLTextAreaElement?.prototype
-          : window.HTMLInputElement?.prototype;
-        const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) setter.call(inputEl, text);
-        else inputEl.value = text;
-        try {
-          inputEl.dispatchEvent(new InputEvent('input', {
-            bubbles: true,
-            composed: true,
-            inputType: 'insertText',
-            data: text,
-          }));
-        } catch {
-          inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-        }
-        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-      } else {
-        try {
-          const sel = window.getSelection?.();
-          if (sel && document.createRange) {
-            const range = document.createRange();
-            range.selectNodeContents(inputEl);
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
-          document.execCommand?.('selectAll', false);
-          document.execCommand?.('delete', false);
-        } catch {
-          // ignore selection clear errors
-        }
-
-        let inserted = false;
-        try {
-          inserted = Boolean(document.execCommand?.('insertText', false, text));
-        } catch {
-          inserted = false;
-        }
-        const currentText = String(inputEl.textContent || '');
-        if (!inserted || !currentText.includes(text.slice(0, 20))) {
-          if (inputEl.classList?.contains('ProseMirror')) {
-            inputEl.innerHTML = '';
-            const p = document.createElement('p');
-            p.textContent = text;
-            inputEl.appendChild(p);
-          } else {
-            inputEl.textContent = text;
-          }
-          try {
-            inputEl.dispatchEvent(new InputEvent('input', {
-              bubbles: true,
-              composed: true,
-              inputType: 'insertText',
-              data: text,
-            }));
-          } catch {
-            inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-          }
-        }
-        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-
-      // Wait ~250ms for the UI send button to transition from microphone to send button
-      await new Promise((r) => setTimeout(r, 250));
-      if (controller.signal.aborted) {
-        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
-      }
-
-      const sendSelectors = [
-        'button[aria-label*="send" i]',
-        'button[aria-label*="submit" i]',
-        'md-icon-button.send-button:not(.microphone)',
-        'button[type="submit"]',
-      ];
       const isButtonEnabled = (btn) => {
         if (!btn) return false;
         if (btn.disabled) return false;
@@ -1453,85 +1290,287 @@
         return isElementVisible(btn);
       };
 
-      let sendBtn = null;
-      for (const sel of sendSelectors) {
-        const matches = deepQuerySelectorAll(document, sel);
-        sendBtn = matches.find(isButtonEnabled) || null;
-        if (sendBtn) break;
-      }
+      const sendSelectors = [
+        'button[aria-label*="send" i]',
+        'button[aria-label*="submit" i]',
+        'md-icon-button.send-button:not(.microphone)',
+        'button[type="submit"]',
+      ];
+      const isDiscoveryUrl = (u) => /discoveryengine\.googleapis\.com|streamAssist|widgetStreamAssist|converse|answer/i.test(String(u || ''));
 
-      if (sendBtn) {
-        const innerBtn = sendBtn.shadowRoot?.querySelector?.('button') || null;
-        if (innerBtn && isButtonEnabled(innerBtn)) {
-          innerBtn.click();
+      let emittedText = '';
+      let lastFetchError = '';
+
+      const executeSubmitAndWait = async () => {
+        const activeInput = (inputEl && inputEl.isConnected !== false)
+          ? inputEl
+          : (typeof document !== 'undefined' ? deepQuerySelector(document, inputSelectors) : null);
+        if (!activeInput) {
+          throw new Error(`Vertex AI Search input element detached on ${host}`);
+        }
+
+        const baselineLeafTexts = getLeafTexts();
+        const baselineConvText = getConvText();
+
+        let fetchInFlight = 0;
+        let fetchSeen = false;
+        let lastDiscoveryDoneAt = 0;
+        let fetchFinishedWithText = false;
+
+        const emitTextDelta = (candidate) => {
+          if (typeof candidate !== 'string' || !candidate) return;
+          let delta = '';
+          if (!emittedText) {
+            delta = candidate;
+            emittedText = candidate;
+          } else if (candidate === emittedText) {
+            delta = '';
+          } else if (candidate.startsWith(emittedText)) {
+            delta = candidate.slice(emittedText.length);
+            emittedText = candidate;
+          } else {
+            delta = candidate;
+            emittedText += candidate;
+          }
+          if (delta) push('text', delta);
+        };
+
+        const getDomFallbackCandidate = () => {
+          const curLeaves = getLeafTexts();
+          if (curLeaves.length > baselineLeafTexts.length) {
+            return curLeaves.slice(baselineLeafTexts.length).join('\n\n').trim();
+          }
+          if (curLeaves.length > 0 && curLeaves.length === baselineLeafTexts.length) {
+            const lastCur = curLeaves[curLeaves.length - 1];
+            const lastBase = baselineLeafTexts[baselineLeafTexts.length - 1];
+            if (lastCur && lastCur !== lastBase) {
+              return lastCur.startsWith(lastBase) ? lastCur.slice(lastBase.length).trim() : lastCur;
+            }
+          }
+          const curConv = getConvText();
+          if (curConv && curConv.length > baselineConvText.length) {
+            let added = curConv.startsWith(baselineConvText)
+              ? curConv.slice(baselineConvText.length).trim()
+              : curConv;
+            const trimmedPrompt = String(text).trim();
+            if (trimmedPrompt && added.startsWith(trimmedPrompt)) {
+              added = added.slice(trimmedPrompt.length).trim();
+            }
+            if (added) return added;
+          }
+          return '';
+        };
+
+        if (typeof window !== 'undefined' && typeof originalFetch === 'function') {
+          wrappedFetch = async function interceptedFetch(...args) {
+            const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+            const res = await originalFetch.apply(this, args);
+            if (isDiscoveryUrl(reqUrl)) {
+              fetchSeen = true;
+              fetchInFlight++;
+              const cloned = res.clone();
+              (async () => {
+                try {
+                  if (!cloned.ok) {
+                    lastFetchError = `HTTP ${cloned.status}`;
+                    return;
+                  }
+                  if (cloned.body && typeof cloned.body.getReader === 'function') {
+                    const reader = cloned.body.getReader();
+                    const decoder = new TextDecoder();
+                    let pending = '';
+                    for (;;) {
+                      const { value, done } = await reader.read();
+                      if (done) break;
+                      pending += decoder.decode(value, { stream: true });
+                      const { objects, rest } = drainBalancedJsonObjects(pending);
+                      pending = rest;
+                      for (const obj of objects) {
+                        emitTextDelta(extractDiscoveryEngineText(obj));
+                      }
+                    }
+                    pending += decoder.decode();
+                    if (pending.trim()) {
+                      const { objects } = drainBalancedJsonObjects(pending);
+                      for (const obj of objects) {
+                        emitTextDelta(extractDiscoveryEngineText(obj));
+                      }
+                    }
+                  } else {
+                    const raw = await cloned.text();
+                    const { objects } = drainBalancedJsonObjects(raw);
+                    for (const obj of objects) {
+                      emitTextDelta(extractDiscoveryEngineText(obj));
+                    }
+                  }
+                } catch {
+                  // ignore clone stream read failures; DOM fallback handles recovery
+                } finally {
+                  fetchInFlight = Math.max(0, fetchInFlight - 1);
+                  if (fetchInFlight === 0) {
+                    lastDiscoveryDoneAt = Date.now();
+                    if (emittedText.trim().length > 0) {
+                      fetchFinishedWithText = true;
+                    }
+                  }
+                }
+              })();
+            }
+            return res;
+          };
+          window.fetch = wrappedFetch;
+        }
+
+        // Focus input, clear existing content, and insert prompt
+        activeInput.focus();
+        const isTextControl = activeInput.tagName === 'TEXTAREA' || activeInput.tagName === 'INPUT';
+        if (isTextControl) {
+          const proto = activeInput.tagName === 'TEXTAREA'
+            ? window.HTMLTextAreaElement?.prototype
+            : window.HTMLInputElement?.prototype;
+          const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          if (setter) setter.call(activeInput, text);
+          else activeInput.value = text;
+          try {
+            activeInput.dispatchEvent(new InputEvent('input', {
+              bubbles: true,
+              composed: true,
+              inputType: 'insertText',
+              data: text,
+            }));
+          } catch {
+            activeInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          }
+          activeInput.dispatchEvent(new Event('change', { bubbles: true }));
         } else {
-          sendBtn.click();
-        }
-      } else {
-        inputEl.dispatchEvent(new KeyboardEvent('keydown', {
-          key: 'Enter',
-          code: 'Enter',
-          keyCode: 13,
-          which: 13,
-          bubbles: true,
-          composed: true,
-        }));
-      }
-
-      push('status', `[gemini-enterprise] Prompt submitted. Monitoring answer...`);
-
-      const getDomFallbackCandidate = () => {
-        const curLeaves = getLeafTexts();
-        if (curLeaves.length > baselineLeafTexts.length) {
-          return curLeaves.slice(baselineLeafTexts.length).join('\n\n').trim();
-        }
-        if (curLeaves.length > 0 && curLeaves.length === baselineLeafTexts.length) {
-          const lastCur = curLeaves[curLeaves.length - 1];
-          const lastBase = baselineLeafTexts[baselineLeafTexts.length - 1];
-          if (lastCur && lastCur !== lastBase) {
-            return lastCur.startsWith(lastBase) ? lastCur.slice(lastBase.length).trim() : lastCur;
+          try {
+            const sel = window.getSelection?.();
+            if (sel && document.createRange) {
+              const range = document.createRange();
+              range.selectNodeContents(activeInput);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+            document.execCommand?.('selectAll', false);
+            document.execCommand?.('delete', false);
+          } catch {
+            // ignore selection clear errors
           }
-        }
-        const curConv = getConvText();
-        if (curConv && curConv.length > baselineConvText.length) {
-          let added = curConv.startsWith(baselineConvText)
-            ? curConv.slice(baselineConvText.length).trim()
-            : curConv;
-          const trimmedPrompt = String(text).trim();
-          if (trimmedPrompt && added.startsWith(trimmedPrompt)) {
-            added = added.slice(trimmedPrompt.length).trim();
+
+          let inserted = false;
+          try {
+            inserted = Boolean(document.execCommand?.('insertText', false, text));
+          } catch {
+            inserted = false;
           }
-          if (added) return added;
+          const currentText = String(activeInput.textContent || '');
+          if (!inserted || !currentText.includes(text.slice(0, 20))) {
+            if (activeInput.classList?.contains('ProseMirror')) {
+              activeInput.innerHTML = '';
+              const p = document.createElement('p');
+              p.textContent = text;
+              activeInput.appendChild(p);
+            } else {
+              activeInput.textContent = text;
+            }
+            try {
+              activeInput.dispatchEvent(new InputEvent('input', {
+                bubbles: true,
+                composed: true,
+                inputType: 'insertText',
+                data: text,
+              }));
+            } catch {
+              activeInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            }
+          }
+          activeInput.dispatchEvent(new Event('change', { bubbles: true }));
         }
-        return '';
-      };
 
-      let lastDomText = '';
-      let lastDomChangeAt = 0;
-
-      while (!timedOut && !controller.signal.aborted) {
-        if (fetchFinishedWithText && emittedText.trim().length > 0) {
-          break;
+        // Wait ~250ms for the UI send button to transition from microphone to send button
+        await new Promise((r) => setTimeout(r, 250));
+        if (controller.signal.aborted) {
+          throw Object.assign(new Error('aborted'), { name: 'AbortError' });
         }
 
-        if (fetchInFlight === 0 && !emittedText.trim()) {
-          const candidate = getDomFallbackCandidate();
-          if (candidate) {
-            if (candidate !== lastDomText) {
-              lastDomText = candidate;
-              lastDomChangeAt = Date.now();
-            } else if (Date.now() - lastDomChangeAt >= 1500) {
-              emitTextDelta(lastDomText);
+        let sendBtn = null;
+        for (const sel of sendSelectors) {
+          const matches = deepQuerySelectorAll(document, sel);
+          sendBtn = matches.find(isButtonEnabled) || null;
+          if (sendBtn) break;
+        }
+
+        if (sendBtn) {
+          const innerBtn = sendBtn.shadowRoot?.querySelector?.('button') || null;
+          if (innerBtn && isButtonEnabled(innerBtn)) {
+            innerBtn.click();
+          } else {
+            sendBtn.click();
+          }
+        } else {
+          activeInput.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            keyCode: 13,
+            which: 13,
+            bubbles: true,
+            composed: true,
+          }));
+        }
+
+        push('status', `[gemini-enterprise] Prompt submitted. Monitoring answer...`);
+
+        let lastDomText = '';
+        let lastDomChangeAt = 0;
+
+        while (!timedOut && !controller.signal.aborted) {
+          if (fetchFinishedWithText && emittedText.trim().length > 0) {
+            break;
+          }
+
+          if (fetchInFlight === 0 && !emittedText.trim()) {
+            const candidate = getDomFallbackCandidate();
+            if (candidate) {
+              if (candidate !== lastDomText) {
+                lastDomText = candidate;
+                lastDomChangeAt = Date.now();
+              } else if (Date.now() - lastDomChangeAt >= 1500) {
+                emitTextDelta(lastDomText);
+                break;
+              }
+            } else if (fetchSeen && lastDiscoveryDoneAt > 0 && (Date.now() - lastDiscoveryDoneAt >= 1500)) {
+              // Discovery stream finished empty and DOM remained unchanged for 1500ms
               break;
             }
           }
+
+          await new Promise((r) => setTimeout(r, 150));
         }
 
-        await new Promise((r) => setTimeout(r, 150));
-      }
+        if (!emittedText.trim() && lastDomText.trim()) {
+          emitTextDelta(lastDomText);
+        }
 
-      if (!emittedText.trim() && lastDomText.trim()) {
-        emitTextDelta(lastDomText);
+        // Settle window re-check before treating completion as empty
+        if (!emittedText.trim() && !lastFetchError && !controller.signal.aborted) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const settledCandidate = getDomFallbackCandidate();
+          if (settledCandidate) {
+            emitTextDelta(settledCandidate);
+          }
+        }
+
+        if (typeof window !== 'undefined' && originalFetch && window.fetch === wrappedFetch) {
+          window.fetch = originalFetch;
+          wrappedFetch = null;
+        }
+      };
+
+      await executeSubmitAndWait();
+
+      if (!emittedText.trim() && !lastFetchError && !timedOut && !controller.signal.aborted) {
+        push('status', 'Vertex cold-call empty response — retrying once...');
+        await executeSubmitAndWait();
       }
 
       if (!emittedText.trim()) {

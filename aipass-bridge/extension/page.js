@@ -1643,8 +1643,25 @@
 
   function vertexSlugsMatch(a, b) {
     if (!a || !b) return false;
-    return a === b || a.replace(/\./g, '-') === b.replace(/\./g, '-');
+    const norm = (s) => s.replace(/\./g, '-');
+    const stripPreview = (s) => norm(s).replace(/-preview$/i, '');
+    return a === b || norm(a) === norm(b) || stripPreview(a) === stripPreview(b);
   }
+
+  function findVertexMenuItems(root, anchor) {
+    let items = deepQuerySelectorAll(root, 'md-menu-item, [role="menuitem"]');
+    if (!items.length && typeof document !== 'undefined') {
+      items = deepQuerySelectorAll(document, 'md-menu-item, [role="menuitem"]');
+    }
+    if (!items.length && root && typeof root.querySelectorAll === 'function') {
+      items = Array.from(root.querySelectorAll('button')).filter(
+        (el) => el !== anchor && el.id !== 'model-selector-menu-anchor' && !el.hasAttribute('aria-haspopup')
+      );
+    }
+    return items;
+  }
+
+  let isScrapingVertexModels = false;
 
   async function selectVertexModel(targetModelId) {
     if (!targetModelId || targetModelId === 'gemini-enterprise-vertex') return;
@@ -1662,10 +1679,7 @@
     anchor.click();
     await new Promise((r) => setTimeout(r, 150));
 
-    let items = Array.from(root.querySelectorAll('md-menu-item, [role="menuitem"]'));
-    if (!items.length) {
-      items = Array.from(root.querySelectorAll('button')).filter((el) => el !== anchor && el.id !== 'model-selector-menu-anchor');
-    }
+    const items = findVertexMenuItems(root, anchor);
     const match = items.find((el) => {
       const slug = normalizeVertexSlug(extractVertexItemLabel(el));
       return vertexSlugsMatch(slug, targetSlug);
@@ -1699,6 +1713,7 @@
             observer.disconnect();
             return;
           }
+          if (isScrapingVertexModels) return;
           if (debounceTimer) clearTimeout(debounceTimer);
           debounceTimer = setTimeout(() => {
             discoverModels().catch(() => {});
@@ -1711,11 +1726,23 @@
       const seenIds = new Set();
       if (selectorEl) {
         const root = selectorEl.shadowRoot || selectorEl;
-        let items = Array.from(root.querySelectorAll('md-menu-item, [role="menuitem"]'));
-        if (!items.length) {
-          items = Array.from(root.querySelectorAll('button')).filter(
-            (el) => el.id !== 'model-selector-menu-anchor' && !el.hasAttribute('aria-haspopup')
-          );
+        const anchor = root.querySelector('#model-selector-menu-anchor, [aria-label*="Choose model" i]')
+          || deepQuerySelector(root, ['#model-selector-menu-anchor', '[aria-label*="Choose model" i]'], { requireVisible: false });
+        let items = findVertexMenuItems(root, anchor);
+        if (!items.length && anchor && typeof anchor.click === 'function') {
+          isScrapingVertexModels = true;
+          try {
+            anchor.click();
+            await new Promise((r) => setTimeout(r, 150));
+            items = findVertexMenuItems(root, anchor);
+          } finally {
+            try {
+              anchor.click();
+            } catch {
+              // ignore
+            }
+            isScrapingVertexModels = false;
+          }
         }
         for (const item of items) {
           const label = extractVertexItemLabel(item);

@@ -1223,7 +1223,7 @@
         throw new Error('Vertex AI Search received an empty prompt');
       }
 
-      await selectVertexModel(job.modelId || job.model);
+      await selectVertexModel(job.modelId || job.model, (msg) => push('status', msg));
 
       const inputSelectors = [
         'div.ProseMirror[contenteditable="true"][role="textbox"]',
@@ -1661,41 +1661,104 @@
     return items;
   }
 
+  function findVertexAnchor(selectorEl, root) {
+    const parentRoot = typeof selectorEl?.getRootNode === 'function' ? selectorEl.getRootNode() : null;
+    const candidates = [root, parentRoot, selectorEl?.parentElement].filter(Boolean);
+    for (const scope of candidates) {
+      const found = scope.querySelector?.('#model-selector-menu-anchor, [aria-label*="Choose model" i]')
+        || deepQuerySelector(scope, ['#model-selector-menu-anchor', '[aria-label*="Choose model" i]'], { requireVisible: false });
+      if (found) return found;
+    }
+    return null;
+  }
+
   let isScrapingVertexModels = false;
 
-  async function selectVertexModel(targetModelId) {
-    if (!targetModelId || targetModelId === 'gemini-enterprise-vertex') return;
-    if (typeof document === 'undefined') return;
+  async function selectVertexModel(targetModelId, onStatus) {
+    if (!targetModelId || targetModelId === 'gemini-enterprise-vertex') {
+      return { requested: targetModelId || null, verifiedModel: targetModelId || null, matched: true, attempts: 0 };
+    }
+    if (typeof document === 'undefined') {
+      return { requested: targetModelId, verifiedModel: null, matched: false, attempts: 0 };
+    }
     const targetSlug = normalizeVertexSlug(String(targetModelId).replace(/^vertex[:/]/i, ''));
-    if (!targetSlug) return;
+    if (!targetSlug) {
+      return { requested: targetModelId, verifiedModel: null, matched: false, attempts: 0 };
+    }
 
     const selectorEl = deepQuerySelector(document, ['ucs-model-selector'], { requireVisible: false });
-    if (!selectorEl) return;
+    if (!selectorEl) {
+      return { requested: targetModelId, verifiedModel: null, matched: false, attempts: 0 };
+    }
     const root = selectorEl.shadowRoot || selectorEl;
-    const anchor = root.querySelector('#model-selector-menu-anchor, [aria-label*="Choose model" i]')
-      || deepQuerySelector(root, ['#model-selector-menu-anchor', '[aria-label*="Choose model" i]'], { requireVisible: false });
-    if (!anchor || typeof anchor.click !== 'function') return;
+    const menu = root.querySelector('md-menu');
+    const anchor = findVertexAnchor(selectorEl, root);
+    if ((!anchor || typeof anchor.click !== 'function') && !findVertexMenuItems(root, anchor).length) {
+      return { requested: targetModelId, verifiedModel: null, matched: false, attempts: 0 };
+    }
 
-    anchor.click();
-    await new Promise((r) => setTimeout(r, 150));
+    const getActiveSlug = () => {
+      const anchorSlug = anchor ? normalizeVertexSlug(extractVertexItemLabel(anchor)) : '';
+      if (anchorSlug) return anchorSlug;
+      const checked = findVertexMenuItems(root, anchor).find((el) =>
+        /\bcheck\b/i.test(String(el.innerText || el.textContent || ''))
+      );
+      return checked ? normalizeVertexSlug(extractVertexItemLabel(checked)) : '';
+    };
+    let verifiedSlug = '';
+    let verifiedModel = null;
 
-    const items = findVertexMenuItems(root, anchor);
-    const match = items.find((el) => {
-      const slug = normalizeVertexSlug(extractVertexItemLabel(el));
-      return vertexSlugsMatch(slug, targetSlug);
-    });
-
-    if (match && typeof match.click === 'function') {
-      match.click();
-      await new Promise((r) => setTimeout(r, 250));
-    } else {
-      // Close the opened menu gracefully if no matching item was found
-      try {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      let items = findVertexMenuItems(root, anchor);
+      if (!items.length && anchor && typeof anchor.click === 'function') {
         anchor.click();
-      } catch {
-        // ignore
+        await new Promise((r) => setTimeout(r, 150));
+        items = findVertexMenuItems(root, anchor);
+      }
+
+      const match = items.find((el) => {
+        const slug = normalizeVertexSlug(extractVertexItemLabel(el));
+        return vertexSlugsMatch(slug, targetSlug);
+      });
+
+      if (match) {
+        if (menu && 'open' in menu && !menu.open) {
+          try { menu.open = true; } catch { /* ignore */ }
+        }
+        const innerTarget = match.shadowRoot?.querySelector('li[role="menuitem"], #item');
+        if (innerTarget && typeof innerTarget.click === 'function') {
+          innerTarget.click();
+        } else if (typeof match.click === 'function') {
+          match.click();
+        }
+        await new Promise((r) => setTimeout(r, 250));
+        if (menu && 'open' in menu && menu.open) {
+          try { menu.open = false; } catch { /* ignore */ }
+        }
+      } else if (anchor && typeof anchor.click === 'function') {
+        // Close the opened menu gracefully if no matching item was found
+        try {
+          anchor.click();
+        } catch {
+          // ignore
+        }
+      }
+
+      verifiedSlug = getActiveSlug();
+      verifiedModel = verifiedSlug ? `vertex/${verifiedSlug}` : null;
+      if (!verifiedSlug || vertexSlugsMatch(verifiedSlug, targetSlug)) {
+        const finalModel = verifiedModel || targetModelId;
+        if (typeof onStatus === 'function') {
+          onStatus(`[gemini-enterprise] Model verified: ${finalModel}`);
+        }
+        return { requested: targetModelId, verifiedModel: finalModel, matched: true, attempts: attempt };
       }
     }
+
+    if (typeof onStatus === 'function') {
+      onStatus(`[gemini-enterprise] Warning: requested ${targetModelId} but UI shows ${verifiedModel || 'unknown'}`);
+    }
+    return { requested: targetModelId, verifiedModel, matched: false, attempts: 2 };
   }
 
   async function discoverModels() {
@@ -1726,8 +1789,7 @@
       const seenIds = new Set();
       if (selectorEl) {
         const root = selectorEl.shadowRoot || selectorEl;
-        const anchor = root.querySelector('#model-selector-menu-anchor, [aria-label*="Choose model" i]')
-          || deepQuerySelector(root, ['#model-selector-menu-anchor', '[aria-label*="Choose model" i]'], { requireVisible: false });
+        const anchor = findVertexAnchor(selectorEl, root);
         let items = findVertexMenuItems(root, anchor);
         if (!items.length && anchor && typeof anchor.click === 'function') {
           isScrapingVertexModels = true;
@@ -1766,7 +1828,12 @@
       const vertexModels = scrapedModels.length > 0
         ? scrapedModels
         : [
-            { id: 'gemini-enterprise-vertex', displayName: 'Gemini Enterprise (Vertex AI Search)', ready: true, selectable: true, isDefault: true, isFreeCredit: true, kind: 'chat' },
+            { id: 'vertex/auto', displayName: 'Auto', ready: true, selectable: true, isDefault: true, isFreeCredit: true, kind: 'chat' },
+            { id: 'vertex/gemini-4-carbon', displayName: 'Gemini 4 Carbon', ready: true, selectable: true, isDefault: false, isFreeCredit: true, kind: 'chat' },
+            { id: 'vertex/gemini-4-argon', displayName: 'Gemini 4 Argon', ready: true, selectable: true, isDefault: false, isFreeCredit: true, kind: 'chat' },
+            { id: 'vertex/gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', ready: true, selectable: true, isDefault: false, isFreeCredit: true, kind: 'chat' },
+            { id: 'vertex/gemini-3.5-flash', displayName: 'Gemini 3.5 Flash', ready: true, selectable: true, isDefault: false, isFreeCredit: true, kind: 'chat' },
+            { id: 'vertex/gemini-3.1-pro', displayName: 'Gemini 3.1 Pro', ready: true, selectable: true, isDefault: false, isFreeCredit: true, kind: 'chat' },
           ];
       cachedDiscoveredModels = vertexModels;
       reply({

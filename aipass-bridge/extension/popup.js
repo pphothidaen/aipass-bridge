@@ -2,6 +2,15 @@ const $ = (id) => document.getElementById(id);
 
 const DEFAULT_BRIDGE = 'https://aipass-web-bridge.taijustarrett417.workers.dev';
 let bridge = DEFAULT_BRIDGE;
+
+const isDeprecatedBridgeUrl = (url) => {
+  if (!url) return false;
+  try {
+    return /\.pansakorn\.workers\.dev$/i.test(new URL(String(url).trim()).hostname);
+  } catch {
+    return /pansakorn\.workers\.dev/i.test(String(url));
+  }
+};
 let modelSignature = '';
 let currentAction = null;   // what the hero button does right now
 let pollTimer = null;
@@ -403,7 +412,12 @@ function renderUsableModels(pages, srv, savedDefault = null) {
 async function render() {
   const saved = await chrome.storage.local.get(['bridgeUrl', 'bridgeToken', 'defaultModel']);
   if (saved?.bridgeUrl) {
-    bridge = saved.bridgeUrl;
+    if (isDeprecatedBridgeUrl(saved.bridgeUrl)) {
+      bridge = DEFAULT_BRIDGE;
+      await chrome.storage.local.set({ bridgeUrl: DEFAULT_BRIDGE }).catch(() => {});
+    } else {
+      bridge = saved.bridgeUrl;
+    }
   } else {
     const sw = await swStatus();
     if (sw?.bridgeUrl) bridge = sw.bridgeUrl;

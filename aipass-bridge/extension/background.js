@@ -87,10 +87,23 @@ function ensureOffscreenDocument() {
   return offscreenSetup;
 }
 
+const isDeprecatedBridgeUrl = (url) => {
+  if (!url) return false;
+  try {
+    return /\.pansakorn\.workers\.dev$/i.test(new URL(String(url).trim()).hostname);
+  } catch {
+    return /pansakorn\.workers\.dev/i.test(String(url));
+  }
+};
+
 const bridgeUrl = async () => {
   try {
     const res = await chrome.storage.local.get(['bridgeUrl', 'userConfigured']);
     const val = res?.bridgeUrl ? String(res.bridgeUrl).trim() : '';
+    if (isDeprecatedBridgeUrl(val)) {
+      await chrome.storage.local.set({ bridgeUrl: DEFAULT_BRIDGE }).catch(() => {});
+      return DEFAULT_BRIDGE;
+    }
     if (!val || (!res?.userConfigured && (val === 'http://127.0.0.1:8787' || val === 'http://localhost:8787'))) {
       return DEFAULT_BRIDGE;
     }
@@ -1114,7 +1127,7 @@ async function initDefaults() {
   try {
     const existing = await chrome.storage.local.get(['bridgeUrl', 'bridgeToken', 'userConfigured']);
     const updates = {};
-    if (!existing.bridgeUrl || (!existing.userConfigured && (existing.bridgeUrl === 'http://127.0.0.1:8787' || existing.bridgeUrl === 'http://localhost:8787'))) {
+    if (!existing.bridgeUrl || isDeprecatedBridgeUrl(existing.bridgeUrl) || (!existing.userConfigured && (existing.bridgeUrl === 'http://127.0.0.1:8787' || existing.bridgeUrl === 'http://localhost:8787'))) {
       updates.bridgeUrl = DEFAULT_BRIDGE;
     }
     if (!existing.bridgeToken) {

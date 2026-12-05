@@ -12,6 +12,8 @@ editor, and any OpenAI-compatible tool — and lets it read and write your local
 
 [![test](https://github.com/niawjunior/aipass-bridge/actions/workflows/test.yml/badge.svg)](https://github.com/niawjunior/aipass-bridge/actions/workflows/test.yml)
 
+> **Latest Highlights (v0.7.11):** Added live **Gemini Enterprise / Vertex AI Search** execution via Shadow DOM (`discoveryengine` stream tap + DOM fallback), dynamic `ucs-model-selector` model discovery and switching (`vertex/<slug>`), hash-deduplicated `/ext/sites` sync, and a 1500ms settle + single automatic retry for cold-call empty responses.
+
 </div>
 
 ---

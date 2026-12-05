@@ -1209,8 +1209,27 @@
       buffer.push({ kind, text });
     };
 
+    const IDLE_TIMEOUT_BASE_MS = 45000;
+    const IDLE_TIMEOUT_JITTER_MS = 5000;
+    const HARD_CAP_MS = 180000;
+    const computeIdleTimeoutMs = () => IDLE_TIMEOUT_BASE_MS + Math.floor(Math.random() * IDLE_TIMEOUT_JITTER_MS);
+
     let timedOut = false;
-    const timeoutTimer = setTimeout(() => { timedOut = true; }, 60000);
+    let timeoutReason = '';
+    let streamFailedReason = '';
+    let idleTimer = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        timeoutReason = 'idle';
+      }, computeIdleTimeoutMs());
+    };
+    resetIdleTimer();
+    const hardCapTimer = setTimeout(() => {
+      timedOut = true;
+      timeoutReason = 'hard_cap';
+    }, HARD_CAP_MS);
     const originalFetch = typeof window !== 'undefined' ? window.fetch : null;
     let wrappedFetch = null;
 
@@ -1384,9 +1403,24 @@
                     const decoder = new TextDecoder();
                     let pending = '';
                     let streamSucceeded = false;
+                    let lastThinkingBeatAt = 0;
                     const processDiscoveryObj = (obj) => {
+                      if (!obj || typeof obj !== 'object') return;
+                      resetIdleTimer();
+                      const ans = obj?.streamAssistResponse?.answer || obj?.answer;
+                      const st = ans?.state;
+                      const hasThought = Array.isArray(ans?.replies) && ans.replies.some((r) =>
+                        r?.thought === true || r?.groundedContent?.content?.thought === true
+                      );
+                      if ((st === 'IN_PROGRESS' || hasThought) && Date.now() - lastThinkingBeatAt >= 3000) {
+                        lastThinkingBeatAt = Date.now();
+                        push('status', '[gemini-enterprise] Thinking...');
+                      }
                       emitTextDelta(extractDiscoveryEngineText(obj));
-                      const st = obj?.streamAssistResponse?.answer?.state || obj?.answer?.state;
+                      if (st === 'FAILED' || obj?.error?.message) {
+                        streamFailedReason = obj?.error?.message || 'Vertex AI Search reported state FAILED';
+                        return;
+                      }
                       if (st === 'SUCCEEDED' && emittedText.trim().length > 0) {
                         fetchFinishedWithText = true;
                         streamSucceeded = true;
@@ -1401,13 +1435,13 @@
                       for (const obj of objects) {
                         processDiscoveryObj(obj);
                       }
-                      if (streamSucceeded) {
+                      if (streamSucceeded || streamFailedReason) {
                         try { reader.cancel().catch(() => {}); } catch { /* ignore */ }
                         break;
                       }
                     }
                     pending += decoder.decode();
-                    if (!streamSucceeded && pending.trim()) {
+                    if (!streamSucceeded && !streamFailedReason && pending.trim()) {
                       const { objects } = drainBalancedJsonObjects(pending);
                       for (const obj of objects) {
                         processDiscoveryObj(obj);
@@ -1417,7 +1451,12 @@
                     const raw = await cloned.text();
                     const { objects } = drainBalancedJsonObjects(raw);
                     for (const obj of objects) {
+                      resetIdleTimer();
                       emitTextDelta(extractDiscoveryEngineText(obj));
+                      const st = obj?.streamAssistResponse?.answer?.state || obj?.answer?.state;
+                      if (st === 'FAILED' || obj?.error?.message) {
+                        streamFailedReason = obj?.error?.message || 'Vertex AI Search reported state FAILED';
+                      }
                     }
                   }
                 } catch {
@@ -1540,7 +1579,7 @@
         let lastDomText = '';
         let lastDomChangeAt = 0;
 
-        while (!timedOut && !controller.signal.aborted) {
+        while (!timedOut && !streamFailedReason && !controller.signal.aborted) {
           if (fetchFinishedWithText && emittedText.trim().length > 0) {
             break;
           }
@@ -1569,7 +1608,7 @@
         }
 
         // Settle window re-check before treating completion as empty
-        if (!emittedText.trim() && !lastFetchError && !controller.signal.aborted) {
+        if (!emittedText.trim() && !lastFetchError && !streamFailedReason && !timedOut && !controller.signal.aborted) {
           await new Promise((r) => setTimeout(r, 1500));
           const settledCandidate = getDomFallbackCandidate();
           if (settledCandidate) {
@@ -1585,9 +1624,14 @@
 
       await executeSubmitAndWait();
 
-      if (!emittedText.trim() && !lastFetchError && !timedOut && !controller.signal.aborted) {
+      if (!emittedText.trim() && !lastFetchError && !streamFailedReason && !timedOut && !controller.signal.aborted) {
         push('status', 'Vertex cold-call empty response — retrying once...');
+        await new Promise((r) => setTimeout(r, 250 + Math.floor(Math.random() * 1000)));
         await executeSubmitAndWait();
+      }
+
+      if (streamFailedReason) {
+        throw new Error(streamFailedReason);
       }
 
       if (!emittedText.trim()) {
@@ -1595,7 +1639,9 @@
           throw new Error(`Vertex AI Search request failed (${lastFetchError})`);
         }
         if (timedOut) {
-          throw new Error('Vertex AI Search timed out after 60s with no response text');
+          throw new Error(timeoutReason === 'hard_cap'
+            ? 'Vertex AI Search reached 180s hard cap with no response text'
+            : 'Vertex AI Search timed out after inactivity with no response text');
         }
         if (controller.signal.aborted) {
           throw new Error('Vertex AI Search job aborted before receiving a response');
@@ -1620,7 +1666,8 @@
         sessionEpoch: currentSessionEpoch,
       });
     } finally {
-      clearTimeout(timeoutTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      clearTimeout(hardCapTimer);
       clearInterval(ticker);
       if (typeof window !== 'undefined' && originalFetch && window.fetch === wrappedFetch) {
         window.fetch = originalFetch;

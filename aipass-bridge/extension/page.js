@@ -1296,7 +1296,11 @@
         'md-icon-button.send-button:not(.microphone)',
         'button[type="submit"]',
       ];
-      const isDiscoveryUrl = (u) => /discoveryengine\.googleapis\.com|streamAssist|widgetStreamAssist|converse|answer/i.test(String(u || ''));
+      const isDiscoveryUrl = (u) => {
+        const s = String(u || '');
+        if (/CompleteQuery|ListNotification|ListSessions|widgetSearch/i.test(s)) return false;
+        return /widgetStreamAssist|streamAssist|widgetConverse|converse|discoveryengine\.googleapis\.com/i.test(s);
+      };
 
       let emittedText = '';
       let lastFetchError = '';
@@ -1379,6 +1383,15 @@
                     const reader = cloned.body.getReader();
                     const decoder = new TextDecoder();
                     let pending = '';
+                    let streamSucceeded = false;
+                    const processDiscoveryObj = (obj) => {
+                      emitTextDelta(extractDiscoveryEngineText(obj));
+                      const st = obj?.streamAssistResponse?.answer?.state || obj?.answer?.state;
+                      if (st === 'SUCCEEDED' && emittedText.trim().length > 0) {
+                        fetchFinishedWithText = true;
+                        streamSucceeded = true;
+                      }
+                    };
                     for (;;) {
                       const { value, done } = await reader.read();
                       if (done) break;
@@ -1386,14 +1399,18 @@
                       const { objects, rest } = drainBalancedJsonObjects(pending);
                       pending = rest;
                       for (const obj of objects) {
-                        emitTextDelta(extractDiscoveryEngineText(obj));
+                        processDiscoveryObj(obj);
+                      }
+                      if (streamSucceeded) {
+                        try { reader.cancel().catch(() => {}); } catch { /* ignore */ }
+                        break;
                       }
                     }
                     pending += decoder.decode();
-                    if (pending.trim()) {
+                    if (!streamSucceeded && pending.trim()) {
                       const { objects } = drainBalancedJsonObjects(pending);
                       for (const obj of objects) {
-                        emitTextDelta(extractDiscoveryEngineText(obj));
+                        processDiscoveryObj(obj);
                       }
                     }
                   } else {
